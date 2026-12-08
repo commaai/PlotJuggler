@@ -91,10 +91,11 @@ bool DataLoadRlog::readDataFromFile(FileLoadInfo* fileload_info, PlotDataMapRef&
   {
     try
     {
-      capnp::FlatArrayMessageReader cmsg(amsg);
+      capnp::FlatArrayMessageReader cmsg = capnp::FlatArrayMessageReader(amsg);
+      capnp::FlatArrayMessageReader *tmsg = new capnp::FlatArrayMessageReader(kj::ArrayPtr(amsg.begin(), cmsg.getEnd()));
       amsg = kj::ArrayPtr(cmsg.getEnd(), amsg.end());
 
-      capnp::DynamicStruct::Reader event = cmsg.getRoot<capnp::DynamicStruct>(parser.getSchema());
+      capnp::DynamicStruct::Reader event = tmsg->getRoot<capnp::DynamicStruct>(parser.getSchema());
 
       parser.parseMessageCereal(event);
     }
