@@ -54,61 +54,94 @@ bool RlogMessageParser::loadDBC(std::string dbc_str)
   return false;
 }
 
-bool RlogMessageParser::parseMessageCereal(capnp::DynamicStruct::Reader event)
+SeriesNode& RlogMessageParser::getNode(std::unique_ptr<SeriesNode>& node, const std::string& path)
 {
-  if (can_dialog_needed && !streaming && (event.has("can") || event.has("sendcan"))) {
-    selectDBCDialog();  // prompts for and loads DBC
+  if (!node)
+  {
+    node = std::make_unique<SeriesNode>();
+    node->path = path;
+    node->series = &getSeries(path);
+    node->is_can = (path == "/can" || path == "/sendcan");
   }
-
-  uint64_t last_nanos = event.get("logMonoTime").as<uint64_t>();
-  double time_stamp = (double)last_nanos / 1e9;
-  return parseMessageImpl("", event, time_stamp, last_nanos, true);
+  return *node;
 }
 
-bool RlogMessageParser::parseMessageImpl(const std::string& topic_name, capnp::DynamicValue::Reader value, double time_stamp, uint64_t last_nanos, bool is_root)
+void RlogMessageParser::initFields(SeriesNode& node, capnp::StructSchema schema)
 {
-  PJ::PlotData& _data_series = getSeries(topic_name);
+  const int offset = schema.getProto().getStruct().getDiscriminantCount();
+  for (const auto &field : schema.getFields())
+  {
+    std::string name = field.getProto().getName();
 
+    auto &f = node.fields.emplace_back();
+    f.field = field;
+    f.skip = !show_deprecated && name.find("DEPRECATED") != std::string::npos;
+    // field is in a union if discriminant is less than the size of the union
+    // https://github.com/capnproto/capnproto/blob/master/c++/src/capnp/schema.capnp
+    f.in_union = field.getProto().getDiscriminantValue() < offset;
+  }
+}
+
+bool RlogMessageParser::parseMessageCereal(capnp::DynamicStruct::Reader event)
+{
+  uint64_t last_nanos = event.get("logMonoTime").as<uint64_t>();
+  double time_stamp = (double)last_nanos / 1e9;
+  return parseMessageImpl(getNode(root, ""), event, time_stamp, last_nanos, true);
+}
+
+bool RlogMessageParser::parseMessageImpl(SeriesNode& node, capnp::DynamicValue::Reader value, double time_stamp, uint64_t last_nanos, bool is_root)
+{
   switch (value.getType())
   {
     case capnp::DynamicValue::BOOL:
     {
-      _data_series.pushBack({time_stamp, (double)value.as<bool>()});
+      node.series->pushBack({time_stamp, (double)value.as<bool>()});
       break;
     }
 
     case capnp::DynamicValue::INT:
     {
-      _data_series.pushBack({time_stamp, (double)value.as<int64_t>()});
+      node.series->pushBack({time_stamp, (double)value.as<int64_t>()});
       break;
     }
 
     case capnp::DynamicValue::UINT:
     {
-      _data_series.pushBack({time_stamp, (double)value.as<uint64_t>()});
+      node.series->pushBack({time_stamp, (double)value.as<uint64_t>()});
       break;
     }
 
     case capnp::DynamicValue::FLOAT:
     {
-      _data_series.pushBack({time_stamp, (double)value.as<double>()});
+      node.series->pushBack({time_stamp, (double)value.as<double>()});
       break;
     }
 
     case capnp::DynamicValue::LIST:
     {
-      if (topic_name == "/can" || topic_name == "/sendcan")
+      if (node.is_can)
       {
-        parseCanMessage(topic_name, value.as<capnp::DynamicList>(), time_stamp, last_nanos);
+        if (can_dialog_needed && !streaming)
+        {
+          selectDBCDialog();  // prompts for and loads DBC
+        }
+        parseCanMessage(node.path, value.as<capnp::DynamicList>(), time_stamp, last_nanos);
       }
       else
       {
         // TODO: Parse lists properly
-        int i = 0;
-        for(auto element : value.as<capnp::DynamicList>())
+        auto listValue = value.as<capnp::DynamicList>();
+        if (node.items.size() < listValue.size())
         {
-          parseMessageImpl(topic_name + '/' + std::to_string(i), element, time_stamp, last_nanos, false);
-          i++;
+          node.items.resize(listValue.size());
+        }
+        for (uint32_t i = 0; i < listValue.size(); i++)
+        {
+          if (!node.items[i])
+          {
+            getNode(node.items[i], node.path + '/' + std::to_string(i));
+          }
+          parseMessageImpl(*node.items[i], listValue[i], time_stamp, last_nanos, false);
         }
       }
       break;
@@ -117,44 +150,71 @@ bool RlogMessageParser::parseMessageImpl(const std::string& topic_name, capnp::D
     case capnp::DynamicValue::ENUM:
     {
       auto enumValue = value.as<capnp::DynamicEnum>();
-      _data_series.pushBack({time_stamp, (double)enumValue.getRaw()});
+      node.series->pushBack({time_stamp, (double)enumValue.getRaw()});
       break;
     }
 
     case capnp::DynamicValue::STRUCT:
     {
       auto structValue = value.as<capnp::DynamicStruct>();
-      std::string structName;
+      if (node.fields.empty())
+      {
+        initFields(node, structValue.getSchema());
+      }
+
+      SeriesNode::Field *active = nullptr;
       KJ_IF_MAYBE(e_, structValue.which())
       {
-        structName = e_->getProto().getName();
+        active = &node.fields[e_->getIndex()];
       }
       // skips root structs that are deprecated
-      if (!show_deprecated && structName.find("DEPRECATED") != std::string::npos)
+      if (active != nullptr && active->skip)
       {
         break;
       }
 
-      const int offset = structValue.getSchema().getProto().getStruct().getDiscriminantCount();
-      for (const auto &field : structValue.getSchema().getFields())
+      for (auto &f : node.fields)
       {
-        std::string name = field.getProto().getName();
-        if (structValue.has(field) && (show_deprecated || name.find("DEPRECATED") == std::string::npos))
+        if (f.skip || (f.in_union && &f != active) || !structValue.has(f.field))
         {
-          // field is in a union if discriminant is less than the size of the union
-          // https://github.com/capnproto/capnproto/blob/master/c++/src/capnp/schema.capnp
-          const bool in_union = field.getProto().getDiscriminantValue() < offset;
+          continue;
+        }
 
-          if (!is_root || in_union)
+        if (!is_root || f.in_union)
+        {
+          if (!f.node)
           {
-            parseMessageImpl(topic_name + '/' + name, structValue.get(field), time_stamp, last_nanos, false);
+            getNode(f.node, node.path + '/' + f.field.getProto().getName().cStr());
           }
-          else if (is_root && !in_union)
+          parseMessageImpl(*f.node, structValue.get(f.field), time_stamp, last_nanos, false);
+        }
+        else
+        {
+          // Event fields outside the union go under the name of the active union field
+          auto &root_nodes = node.root_nodes[active];
+          if (root_nodes.empty())
           {
-            parseMessageImpl(topic_name + '/' + structName + "/__" + name, structValue.get(field), time_stamp, last_nanos, false);
-            if (name == "logMonoTime") {
-              parseMessageImpl(topic_name + '/' + structName + "/__logMonoTimeSeconds", ((double)structValue.get(field).as<double>())*1e-9, time_stamp, last_nanos, false);
+            root_nodes.resize(node.fields.size() + 1);  // last one is __logMonoTimeSeconds
+          }
+
+          std::string name = f.field.getProto().getName();
+          auto &root_node = root_nodes[f.field.getIndex()];
+          if (!root_node)
+          {
+            std::string structName = (active != nullptr) ? active->field.getProto().getName().cStr() : "";
+            std::string prefix = node.path + '/' + structName + "/__";
+            getNode(root_node, prefix + name);
+            if (name == "logMonoTime")
+            {
+              getNode(root_nodes.back(), prefix + "logMonoTimeSeconds");
             }
+          }
+
+          auto fieldValue = structValue.get(f.field);
+          parseMessageImpl(*root_node, fieldValue, time_stamp, last_nanos, false);
+          if (name == "logMonoTime")
+          {
+            parseMessageImpl(*root_nodes.back(), ((double)fieldValue.as<double>())*1e-9, time_stamp, last_nanos, false);
           }
         }
       }
