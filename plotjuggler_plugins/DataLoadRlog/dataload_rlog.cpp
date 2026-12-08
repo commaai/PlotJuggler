@@ -1,5 +1,7 @@
 #include <dataload_rlog.hpp>
 
+const uint64_t PROGRESS_UPDATE_MSGS = 1000;
+
 QByteArray read_bz2_file(const char* fn){
   int bzError = BZ_OK;
   FILE* f = fopen(fn, "rb");
@@ -83,16 +85,16 @@ bool DataLoadRlog::readDataFromFile(FileLoadInfo* fileload_info, PlotDataMapRef&
 
 
   RlogMessageParser parser("", plot_data);
+  uint64_t msg_count = 0;
 
   while(amsg.size() > 0)
   {
     try
     {
-      capnp::FlatArrayMessageReader cmsg = capnp::FlatArrayMessageReader(amsg);
-      capnp::FlatArrayMessageReader *tmsg = new capnp::FlatArrayMessageReader(kj::ArrayPtr(amsg.begin(), cmsg.getEnd()));
+      capnp::FlatArrayMessageReader cmsg(amsg);
       amsg = kj::ArrayPtr(cmsg.getEnd(), amsg.end());
 
-      capnp::DynamicStruct::Reader event = tmsg->getRoot<capnp::DynamicStruct>(parser.getSchema());
+      capnp::DynamicStruct::Reader event = cmsg.getRoot<capnp::DynamicStruct>(parser.getSchema());
 
       parser.parseMessageCereal(event);
     }
@@ -100,6 +102,11 @@ bool DataLoadRlog::readDataFromFile(FileLoadInfo* fileload_info, PlotDataMapRef&
     {
       std::cerr << e.getDescription().cStr() << std::endl;
       break;
+    }
+
+    if (++msg_count % PROGRESS_UPDATE_MSGS != 0)
+    {
+      continue;
     }
 
     progress_dialog.setValue(max_amsg_size - amsg.size());
