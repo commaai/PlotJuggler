@@ -83,6 +83,7 @@ bool DataLoadRlog::readDataFromFile(FileLoadInfo* fileload_info, PlotDataMapRef&
 
 
   RlogMessageParser parser("", plot_data);
+  uint64_t msg_count = 0;
 
   while(amsg.size() > 0)
   {
@@ -100,6 +101,12 @@ bool DataLoadRlog::readDataFromFile(FileLoadInfo* fileload_info, PlotDataMapRef&
     {
       std::cerr << e.getDescription().cStr() << std::endl;
       break;
+    }
+
+    // updating the progress bar for every message is slow
+    if (++msg_count % 1000 != 0)
+    {
+      continue;
     }
 
     progress_dialog.setValue(max_amsg_size - amsg.size());
